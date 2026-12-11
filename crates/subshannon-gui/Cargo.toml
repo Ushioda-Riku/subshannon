@@ -1,0 +1,13 @@
+[package]
+name = "subshannon-gui"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+subshannon-core = { path = "../subshannon-core" }
+subshannon-net = { path = "../subshannon-net" }
+eframe.workspace = true
+egui.workspace = true
+blake3.workspace = true
+anyhow.workspace = true
+zstd.workspace = true

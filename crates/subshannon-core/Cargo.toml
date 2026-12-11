@@ -1,0 +1,18 @@
+[package]
+name = "subshannon-core"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+blake3.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+crc32fast.workspace = true
+xxhash-rust.workspace = true
+byteorder.workspace = true
+flate2.workspace = true
+image.workspace = true
+zstd.workspace = true
+preflate-rs.workspace = true

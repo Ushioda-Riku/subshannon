@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/subshannon-core",
+    "crates/subshannon-net",
+    "crates/subshannon-cli",
+    "crates/subshannon-gui",
+    "crates/subshannon-bench",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["SubShannon Project"]
+
+[workspace.dependencies]
+blake3 = "1.5"
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+tokio = { version = "1.40", features = ["full"] }
+zstd = "0.13"
+flate2 = "1.0"
+brotli = "7.0"
+lzma-rs = "0.3"
+crc32fast = "1.4"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+byteorder = "1.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
+preflate-rs = "0.7.6"
+eframe = "0.31"
+egui = "0.31"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

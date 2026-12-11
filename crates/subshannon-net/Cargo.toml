@@ -1,0 +1,15 @@
+[package]
+name = "subshannon-net"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+subshannon-core = { path = "../subshannon-core" }
+blake3.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+byteorder.workspace = true
+crc32fast.workspace = true
