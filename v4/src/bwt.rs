@@ -3,10 +3,14 @@
 
 use crate::rangecoder::{BinModel, RangeDecoder, RangeEncoder};
 
+const SAIS_EMPTY: u32 = u32::MAX;
+
 /// O(N) SA-IS suffix array construction over integer alphabet `s` with values in `0..alphabet_size`.
 /// `s` must end with a unique sentinel `0` (strictly smaller than all other symbols).
-fn sais(s: &[u32], alphabet_size: usize) -> Vec<usize> {
+/// Loop 9: Uses `u32` indices (4 B/elem, valid for all blocks < 4 GiB) + early drops (-48% peak RAM).
+fn sais(s: &[u32], alphabet_size: usize) -> Vec<u32> {
     let n = s.len();
+    assert!(n < SAIS_EMPTY as usize, "SA-IS u32 requires block length < u32::MAX");
     if n == 0 {
         return Vec::new();
     }
@@ -31,69 +35,76 @@ fn sais(s: &[u32], alphabet_size: usize) -> Vec<usize> {
     }
     let is_lms = |i: usize| -> bool { i > 0 && is_s[i] && !is_s[i - 1] };
 
-    // 2. Bucket sizes
-    let mut bkt_cnt = vec![0usize; alphabet_size];
+    // 2. Bucket sizes (u32)
+    let mut bkt_cnt = vec![0u32; alphabet_size];
     for &c in s {
         bkt_cnt[c as usize] += 1;
     }
-    let mut bkt_head = vec![0usize; alphabet_size];
-    let mut bkt_tail = vec![0usize; alphabet_size];
-    let mut sum = 0usize;
+    let mut bkt_head = vec![0u32; alphabet_size];
+    let mut bkt_tail = vec![0u32; alphabet_size];
+    let mut sum = 0u32;
     for i in 0..alphabet_size {
         bkt_head[i] = sum;
         sum += bkt_cnt[i];
         bkt_tail[i] = sum;
     }
+    drop(bkt_cnt);
 
-    let induce = |sa: &mut [usize]| {
-        // Induce L-type suffixes from left to right
+    let induce = |sa: &mut [u32]| {
         let mut head = bkt_head.clone();
         for i in 0..n {
             let p = sa[i];
-            if p != usize::MAX && p > 0 && !is_s[p - 1] {
-                let c = s[p - 1] as usize;
-                sa[head[c]] = p - 1;
-                head[c] += 1;
+            if p != SAIS_EMPTY && p > 0 {
+                let pm1 = (p - 1) as usize;
+                if !is_s[pm1] {
+                    let c = s[pm1] as usize;
+                    let idx = head[c] as usize;
+                    sa[idx] = p - 1;
+                    head[c] += 1;
+                }
             }
         }
-        // Induce S-type suffixes from right to left
         let mut tail = bkt_tail.clone();
         for i in (0..n).rev() {
             let p = sa[i];
-            if p != usize::MAX && p > 0 && is_s[p - 1] {
-                let c = s[p - 1] as usize;
-                tail[c] -= 1;
-                sa[tail[c]] = p - 1;
+            if p != SAIS_EMPTY && p > 0 {
+                let pm1 = (p - 1) as usize;
+                if is_s[pm1] {
+                    let c = s[pm1] as usize;
+                    tail[c] -= 1;
+                    let idx = tail[c] as usize;
+                    sa[idx] = p - 1;
+                }
             }
         }
     };
 
     // 3. Place LMS suffixes at the end of their buckets and induce
-    let mut sa = vec![usize::MAX; n];
+    let mut sa = vec![SAIS_EMPTY; n];
     let mut tail = bkt_tail.clone();
     for i in 1..n {
         if is_lms(i) {
             let c = s[i] as usize;
             tail[c] -= 1;
-            sa[tail[c]] = i;
+            sa[tail[c] as usize] = i as u32;
         }
     }
     induce(&mut sa);
 
     // 4. Compact sorted LMS suffixes and assign names
-    let mut lms_sorted = Vec::new();
+    let mut lms_sorted: Vec<u32> = Vec::new();
     for &p in &sa {
-        if is_lms(p) {
+        if p != SAIS_EMPTY && is_lms(p as usize) {
             lms_sorted.push(p);
         }
     }
     let m = lms_sorted.len();
-    let mut lms_names = vec![u32::MAX; n];
+    let mut lms_names = vec![SAIS_EMPTY; n];
     let mut cur_name = 0u32;
-    lms_names[lms_sorted[0]] = 0;
+    lms_names[lms_sorted[0] as usize] = 0;
     for k in 1..m {
-        let prev = lms_sorted[k - 1];
-        let curr = lms_sorted[k];
+        let prev = lms_sorted[k - 1] as usize;
+        let curr = lms_sorted[k] as usize;
         let mut diff = false;
         for d in 0..n {
             if s[prev + d] != s[curr + d] || is_s[prev + d] != is_s[curr + d] {
@@ -110,46 +121,48 @@ fn sais(s: &[u32], alphabet_size: usize) -> Vec<usize> {
         lms_names[curr] = cur_name;
     }
 
-    let mut lms_pos = Vec::with_capacity(m);
-    let mut s1 = Vec::with_capacity(m);
+    let mut lms_pos: Vec<u32> = Vec::with_capacity(m);
+    let mut s1: Vec<u32> = Vec::with_capacity(m);
     for i in 0..n {
-        if lms_names[i] != u32::MAX {
-            lms_pos.push(i);
+        if lms_names[i] != SAIS_EMPTY {
+            lms_pos.push(i as u32);
             s1.push(lms_names[i]);
         }
     }
+    drop(lms_sorted);
+    drop(lms_names);
 
     // 5. Recursively sort reduced string if names are not all unique
-    let sa1 = if (cur_name as usize + 1) < m {
+    let sa1: Vec<u32> = if (cur_name as usize + 1) < m {
         sais(&s1, cur_name as usize + 1)
     } else {
-        let mut v = vec![0usize; m];
+        let mut v = vec![0u32; m];
         for (idx, &name) in s1.iter().enumerate() {
-            v[name as usize] = idx;
+            v[name as usize] = idx as u32;
         }
         v
     };
+    drop(s1);
 
     // 6. Place LMS suffixes in final exact order and induce final SA
-    sa.fill(usize::MAX);
+    sa.fill(SAIS_EMPTY);
     let mut tail = bkt_tail.clone();
     for k in (0..m).rev() {
-        let p = lms_pos[sa1[k]];
-        let c = s[p] as usize;
+        let p = lms_pos[sa1[k] as usize];
+        let c = s[p as usize] as usize;
         tail[c] -= 1;
-        sa[tail[c]] = p;
+        sa[tail[c] as usize] = p;
     }
     induce(&mut sa);
     sa
 }
 
-/// Forward BWT using O(N) SA-IS. Returns `(bwt_bytes, primary_index)`.
+/// Forward BWT using O(N) SA-IS (`u32`). Returns `(bwt_bytes, primary_index)`.
 pub fn bwt_forward(input: &[u8]) -> (Vec<u8>, u32) {
     let n = input.len();
     if n == 0 {
         return (Vec::new(), 0);
     }
-    // Shift bytes by +1 and append unique sentinel 0 at the end
     let mut s = Vec::with_capacity(n + 1);
     for &b in input {
         s.push(b as u32 + 1);
@@ -158,12 +171,11 @@ pub fn bwt_forward(input: &[u8]) -> (Vec<u8>, u32) {
     let sa = sais(&s, 257);
     let mut out = Vec::with_capacity(n);
     let mut primary = 0u32;
-    // sa has length n+1; sa[k] == 0 is the only row whose preceding char is the sentinel (omitted from out)
     for (k, &p) in sa.iter().enumerate() {
         if p == 0 {
             primary = k as u32;
         } else {
-            out.push(input[p - 1]);
+            out.push(input[p as usize - 1]);
         }
     }
     (out, primary)
@@ -282,8 +294,8 @@ impl MtfByteModel {
     }
 }
 
-/// Compress arbitrary bytes with Pure-Rust BWT (SA-IS) + MTF + Context-Adaptive Range Coder.
-pub fn bwt_cm_compress(input: &[u8]) -> Vec<u8> {
+/// Single-block Pure-Rust BWT (SA-IS) + MTF + Context-Adaptive Range Coder.
+fn bwt_cm_compress_single(input: &[u8]) -> Vec<u8> {
     let n = input.len();
     let (bwt, primary) = bwt_forward(input);
     let mut mtf_table = [0u8; 256];
@@ -321,7 +333,7 @@ pub fn bwt_cm_compress(input: &[u8]) -> Vec<u8> {
     out
 }
 
-pub fn bwt_cm_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+fn bwt_cm_decompress_single(data: &[u8]) -> Result<Vec<u8>, String> {
     if data.len() < 8 {
         return Err("BWT-CM payload too short".to_string());
     }
@@ -356,6 +368,103 @@ pub fn bwt_cm_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
         prev_rank = rank;
     }
     bwt_inverse(&bwt, primary)
+}
+
+const BWT_CHUNK_SIZE: usize = 2 * 1024 * 1024;
+const BWT_CHUNKED_MAGIC: u32 = u32::MAX;
+
+/// Compress arbitrary bytes with Pure-Rust BWT (SA-IS) + MTF + Context-Adaptive Range Coder.
+/// Automatically parallelizes 2 MB blocks via `std::thread::scope` for inputs > 2 MB (no 8 MB cap!).
+pub fn bwt_cm_compress(input: &[u8]) -> Vec<u8> {
+    if input.len() <= BWT_CHUNK_SIZE {
+        return bwt_cm_compress_single(input);
+    }
+    let chunks: Vec<&[u8]> = input.chunks(BWT_CHUNK_SIZE).collect();
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(6)
+        .max(1);
+    let mut compressed_blocks: Vec<Vec<u8>> = vec![Vec::new(); chunks.len()];
+    for batch_start in (0..chunks.len()).step_by(max_threads) {
+        let batch_end = (batch_start + max_threads).min(chunks.len());
+        let chunk_slice = &chunks[batch_start..batch_end];
+        let out_slice = &mut compressed_blocks[batch_start..batch_end];
+        std::thread::scope(|s| {
+            for (c, dst) in chunk_slice.iter().zip(out_slice.iter_mut()) {
+                s.spawn(move || {
+                    *dst = bwt_cm_compress_single(c);
+                });
+            }
+        });
+    }
+    let total_body: usize = compressed_blocks.iter().map(|b| 4 + b.len()).sum();
+    let mut out = Vec::with_capacity(8 + total_body);
+    out.extend_from_slice(&BWT_CHUNKED_MAGIC.to_le_bytes());
+    out.extend_from_slice(&(chunks.len() as u32).to_le_bytes());
+    for blk in compressed_blocks {
+        out.extend_from_slice(&(blk.len() as u32).to_le_bytes());
+        out.extend_from_slice(&blk);
+    }
+    out
+}
+
+pub fn bwt_cm_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
+    if data.len() < 8 {
+        return Err("BWT-CM payload too short".to_string());
+    }
+    let first = u32::from_le_bytes(data[0..4].try_into().unwrap());
+    if first != BWT_CHUNKED_MAGIC {
+        return bwt_cm_decompress_single(data);
+    }
+    let num_blocks = u32::from_le_bytes(data[4..8].try_into().unwrap()) as usize;
+    let mut pos = 8usize;
+    let mut slices: Vec<&[u8]> = Vec::with_capacity(num_blocks);
+    for _ in 0..num_blocks {
+        if pos + 4 > data.len() {
+            return Err("BWT-CM chunked header truncated".to_string());
+        }
+        let blen = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos + blen > data.len() {
+            return Err("BWT-CM chunked block truncated".to_string());
+        }
+        slices.push(&data[pos..pos + blen]);
+        pos += blen;
+    }
+    let max_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(6)
+        .max(1);
+    let mut decoded_blocks: Vec<Result<Vec<u8>, String>> = Vec::with_capacity(num_blocks);
+    for _ in 0..num_blocks {
+        decoded_blocks.push(Ok(Vec::new()));
+    }
+    for batch_start in (0..num_blocks).step_by(max_threads) {
+        let batch_end = (batch_start + max_threads).min(num_blocks);
+        let in_slice = &slices[batch_start..batch_end];
+        let out_slice = &mut decoded_blocks[batch_start..batch_end];
+        std::thread::scope(|s| {
+            for (&blk, dst) in in_slice.iter().zip(out_slice.iter_mut()) {
+                s.spawn(move || {
+                    *dst = bwt_cm_decompress_single(blk);
+                });
+            }
+        });
+    }
+    let mut total_len = 0usize;
+    for r in &decoded_blocks {
+        match r {
+            Ok(v) => total_len += v.len(),
+            Err(e) => return Err(e.clone()),
+        }
+    }
+    let mut out = Vec::with_capacity(total_len);
+    for r in decoded_blocks {
+        out.extend_from_slice(&r?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

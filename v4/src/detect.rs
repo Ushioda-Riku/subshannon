@@ -23,6 +23,7 @@ pub enum FileKind {
     HighEntropy = 17,
     BmpImage = 18,
     Y4mVideo = 19,
+    GzipStream = 20,
 }
 
 impl FileKind {
@@ -48,6 +49,7 @@ impl FileKind {
             17 => Some(Self::HighEntropy),
             18 => Some(Self::BmpImage),
             19 => Some(Self::Y4mVideo),
+            20 => Some(Self::GzipStream),
             _ => None,
         }
     }
@@ -74,6 +76,7 @@ impl FileKind {
             Self::HighEntropy => "high-entropy",
             Self::BmpImage => "bmp-image",
             Self::Y4mVideo => "y4m-video",
+            Self::GzipStream => "gzip-stream",
         }
     }
 }
@@ -142,6 +145,9 @@ pub fn detect_file_kind(data: &[u8], filename: Option<&str>) -> FileKind {
     }
     if data.len() >= 4 && &data[0..4] == b"PK\x03\x04" {
         return FileKind::ZipContainer;
+    }
+    if data.len() >= 10 && data[0] == 0x1F && data[1] == 0x8B && data[2] == 0x08 {
+        return FileKind::GzipStream;
     }
     if data.len() >= 5 && &data[0..5] == b"%PDF-" {
         return FileKind::PdfDocument;

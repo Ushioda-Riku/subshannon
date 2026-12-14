@@ -1,128 +1,19 @@
-//! Loop 9 & Loop 11: Composite Archive & Document Container (ZIP / OOXML / EPUB)
-//! Recursive Compound DAG Exact Solid Repack:
-//! 1. Byte-Range Skeleton separation (headers, central directory, non-matching entries verbatim)
-//! 2. Inflates each standard zlib DEFLATE entry via native libz FFI & verifies bit-exact re-deflate level
-//! 3. Recursively applies SubShannon's own domain transforms (CSV TN-ALP, JSONL Shredding, Log Template,
-//!    OBJ Vertex Delta, etc.) to each inflated entry before solid compression!
-//! 100% SHA-256 bit-exact guaranteed!
-
-use std::ffi::c_int;
-#[cfg(target_os = "linux")]
-use std::ffi::{c_char, c_ulong, c_void};
-
-#[cfg(target_os = "linux")]
-#[repr(C)]
-struct ZStream {
-    next_in: *const u8,
-    avail_in: u32,
-    total_in: c_ulong,
-    next_out: *mut u8,
-    avail_out: u32,
-    total_out: c_ulong,
-    msg: *const c_char,
-    state: *mut c_void,
-    zalloc: *const c_void,
-    zfree: *const c_void,
-    opaque: *mut c_void,
-    data_type: c_int,
-    adler: c_ulong,
-    reserved: c_ulong,
-}
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" {
-    fn inflateInit2_(strm: *mut ZStream, window_bits: c_int, version: *const c_char, stream_size: c_int) -> c_int;
-    fn inflate(strm: *mut ZStream, flush: c_int) -> c_int;
-    fn inflateEnd(strm: *mut ZStream) -> c_int;
-    fn deflateInit2_(
-        strm: *mut ZStream,
-        level: c_int,
-        method: c_int,
-        window_bits: c_int,
-        mem_level: c_int,
-        strategy: c_int,
-        version: *const c_char,
-        stream_size: c_int,
-    ) -> c_int;
-    fn deflate(strm: *mut ZStream, flush: c_int) -> c_int;
-    fn deflateEnd(strm: *mut ZStream) -> c_int;
-}
-
-#[cfg(target_os = "linux")]
-const ZLIB_VERSION: &[u8] = b"1.2.13\0";
-
-#[cfg(not(target_os = "linux"))]
-fn raw_inflate(_comp: &[u8], _expected_uncomp: usize) -> Option<Vec<u8>> { None }
-#[cfg(not(target_os = "linux"))]
-fn raw_deflate(_plain: &[u8], _level: i32) -> Option<Vec<u8>> { None }
-
-#[cfg(target_os = "linux")]
-fn raw_inflate(comp: &[u8], expected_uncomp: usize) -> Option<Vec<u8>> {
-    let mut out = vec![0u8; expected_uncomp];
-    let mut strm: ZStream = unsafe { std::mem::zeroed() };
-    strm.next_in = comp.as_ptr();
-    strm.avail_in = comp.len() as u32;
-    strm.next_out = out.as_mut_ptr();
-    strm.avail_out = out.len() as u32;
-    let rc = unsafe {
-        inflateInit2_(
-            &mut strm,
-            -15,
-            ZLIB_VERSION.as_ptr() as *const c_char,
-            std::mem::size_of::<ZStream>() as c_int,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let irc = unsafe { inflate(&mut strm, 4) };
-    let total = strm.total_out as usize;
-    unsafe { inflateEnd(&mut strm) };
-    if irc != 1 || total != expected_uncomp {
-        return None;
-    }
-    Some(out)
-}
-
-#[cfg(target_os = "linux")]
-fn raw_deflate(plain: &[u8], level: c_int) -> Option<Vec<u8>> {
-    let mut out = vec![0u8; plain.len() + (plain.len() >> 3) + 256];
-    let mut strm: ZStream = unsafe { std::mem::zeroed() };
-    strm.next_in = plain.as_ptr();
-    strm.avail_in = plain.len() as u32;
-    strm.next_out = out.as_mut_ptr();
-    strm.avail_out = out.len() as u32;
-    let rc = unsafe {
-        deflateInit2_(
-            &mut strm,
-            level,
-            8,
-            -15,
-            8,
-            0,
-            ZLIB_VERSION.as_ptr() as *const c_char,
-            std::mem::size_of::<ZStream>() as c_int,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    let drc = unsafe { deflate(&mut strm, 4) };
-    let total = strm.total_out as usize;
-    unsafe { deflateEnd(&mut strm) };
-    if drc != 1 {
-        return None;
-    }
-    out.truncate(total);
-    Some(out)
-}
+//! Pure-Rust Cross-Platform Composite Archive & Document Container (ZIP / XLSX / DOCX / PPTX / EPUB)
+//! Zero external crates, zero Linux-only libz FFI!
+//! 1. Parses Central Directory (handling bit-3 data descriptors common in Excel .xlsx & Office files)
+//!    with fallback to sequential Local File Header scan.
+//! 2. Splits every DEFLATE entry (method == 8) via Pure-Rust `preflate::deflate_split` into
+//!    `(plain_bytes, recon_fiber)` with mandatory bit-exact round-trip verification (`deflate_join == comp_slice`).
+//! 3. Recursively applies SubShannon's domain transforms (CSV TN-ALP, JSONL, Log, OBJ) to inflated entries
+//!    and packs them into a single solid stream for cross-file BWT-CM compression!
+//! 100% SHA-256 bit-exact guaranteed across Windows, Linux, and macOS.
 
 struct ZipSpan {
     data_start: usize,
     comp_len: usize,
-    level: u8,
     inner_tid: u8, // 0=Identity, 5=Log, 6=Csv, 7=Jsonl, 11=Obj
     transformed_plain: Vec<u8>,
+    recon_fiber: Vec<u8>,
 }
 
 /// Applies SubShannon's inner domain transforms recursively to an inflated ZIP entry.
@@ -165,18 +56,85 @@ fn inverse_inner_entry(tid: u8, data: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Bit-exact ZIP Byte-Range Solid + Recursive Domain Transform Repack.
-pub fn zip_exact_forward(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    if data.len() < 30 || &data[0..4] != b"PK\x03\x04" {
-        return None;
+/// Parses ZIP Central Directory to collect `(data_start, comp_len, uncomp_len, method, entry_name)`
+/// sorted by `data_start`. Handles bit-3 streaming data descriptors (used by Excel/OOXML/Java).
+fn collect_zip_entries(data: &[u8]) -> Vec<(usize, usize, usize, u16, String)> {
+    let mut entries = Vec::new();
+    // Locate End of Central Directory (EOCD) signature PK\x05\x06 scanning backwards up to 65557 bytes
+    let search_start = data.len().saturating_sub(65557);
+    let mut eocd_pos = None;
+    if data.len() >= 22 {
+        let mut p = data.len() - 22;
+        loop {
+            if &data[p..p + 4] == b"PK\x05\x06" {
+                let comment_len = u16::from_le_bytes([data[p + 20], data[p + 21]]) as usize;
+                if p + 22 + comment_len == data.len() {
+                    eocd_pos = Some(p);
+                    break;
+                }
+            }
+            if p == search_start {
+                break;
+            }
+            p -= 1;
+        }
     }
+
+    if let Some(ep) = eocd_pos {
+        let cd_size = u32::from_le_bytes(data[ep + 12..ep + 16].try_into().unwrap()) as usize;
+        let cd_offset = u32::from_le_bytes(data[ep + 16..ep + 20].try_into().unwrap()) as usize;
+        if cd_offset + cd_size <= data.len() {
+            let mut pos = cd_offset;
+            let cd_end = cd_offset + cd_size;
+            while pos + 46 <= cd_end && &data[pos..pos + 4] == b"PK\x01\x02" {
+                let method = u16::from_le_bytes([data[pos + 10], data[pos + 11]]);
+                let comp_len = u32::from_le_bytes(data[pos + 20..pos + 24].try_into().unwrap()) as usize;
+                let uncomp_len = u32::from_le_bytes(data[pos + 24..pos + 28].try_into().unwrap()) as usize;
+                let name_len = u16::from_le_bytes(data[pos + 28..pos + 30].try_into().unwrap()) as usize;
+                let extra_len = u16::from_le_bytes(data[pos + 30..pos + 32].try_into().unwrap()) as usize;
+                let comment_len = u16::from_le_bytes(data[pos + 32..pos + 34].try_into().unwrap()) as usize;
+                let lfh_off = u32::from_le_bytes(data[pos + 42..pos + 46].try_into().unwrap()) as usize;
+                let next_pos = pos + 46 + name_len + extra_len + comment_len;
+                if next_pos > cd_end {
+                    break;
+                }
+                let name = String::from_utf8_lossy(&data[pos + 46..pos + 46 + name_len]).into_owned();
+                if lfh_off + 30 <= data.len() && &data[lfh_off..lfh_off + 4] == b"PK\x03\x04" {
+                    let lfh_name_len = u16::from_le_bytes([data[lfh_off + 26], data[lfh_off + 27]]) as usize;
+                    let lfh_extra_len = u16::from_le_bytes([data[lfh_off + 28], data[lfh_off + 29]]) as usize;
+                    let data_start = lfh_off + 30 + lfh_name_len + lfh_extra_len;
+                    if let Some(data_end) = data_start.checked_add(comp_len) {
+                        if data_end <= data.len() && comp_len > 0 && uncomp_len > 0 && uncomp_len <= 64 * 1024 * 1024 {
+                            entries.push((data_start, comp_len, uncomp_len, method, name));
+                        }
+                    }
+                }
+                pos = next_pos;
+            }
+        }
+    }
+
+    if !entries.is_empty() {
+        entries.sort_by_key(|e| e.0);
+        // Deduplicate / guard against overlapping byte ranges
+        let mut clean = Vec::with_capacity(entries.len());
+        let mut last_end = 0usize;
+        for e in entries {
+            if e.0 >= last_end {
+                last_end = e.0 + e.1;
+                clean.push(e);
+            }
+        }
+        return clean;
+    }
+
+    // Fallback: sequential Local File Header scan
     let mut pos = 0usize;
-    let mut spans: Vec<ZipSpan> = Vec::new();
     while pos + 30 <= data.len() && &data[pos..pos + 4] == b"PK\x03\x04" {
         let flags = u16::from_le_bytes([data[pos + 6], data[pos + 7]]);
         let method = u16::from_le_bytes([data[pos + 8], data[pos + 9]]);
-        let comp_len = u32::from_le_bytes(data[pos + 18..pos + 22].try_into().ok()?) as usize;
-        let uncomp_len = u32::from_le_bytes(data[pos + 22..pos + 26].try_into().ok()?) as usize;
+        let comp_len = u32::from_le_bytes(data[pos + 18..pos + 22].try_into().unwrap()) as usize;
+        let uncomp_len = u32::from_le_bytes(data[pos + 22..pos + 26].try_into().unwrap()) as usize;
         let name_len = u16::from_le_bytes([data[pos + 26], data[pos + 27]]) as usize;
         let extra_len = u16::from_le_bytes([data[pos + 28], data[pos + 29]]) as usize;
         if (flags & 0x08) != 0 || comp_len == 0 || uncomp_len == 0 || uncomp_len > 64 * 1024 * 1024 {
@@ -184,45 +142,64 @@ pub fn zip_exact_forward(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         }
         let name_end = pos + 30 + name_len;
         let data_start = name_end + extra_len;
-        let data_end = data_start.checked_add(comp_len)?;
+        let Some(data_end) = data_start.checked_add(comp_len) else { break };
         if data_end > data.len() {
             break;
         }
-        let entry_name = std::str::from_utf8(&data[pos + 30..name_end]).unwrap_or("");
-        if method == 8 {
-            let comp_slice = &data[data_start..data_end];
-            if let Some(plain) = raw_inflate(comp_slice, uncomp_len) {
-                let mut matched_level = None;
-                for lvl in [6i32, 9, 1] {
-                    if let Some(recomp) = raw_deflate(&plain, lvl) {
-                        if recomp == comp_slice {
-                            matched_level = Some(lvl as u8);
-                            break;
-                        }
+        let name = String::from_utf8_lossy(&data[pos + 30..name_end]).into_owned();
+        entries.push((data_start, comp_len, uncomp_len, method, name));
+        pos = data_end;
+    }
+    entries
+}
+
+/// Bit-exact Pure-Rust ZIP/XLSX/DOCX/EPUB Preflate + Solid + Recursive Domain Transform Repack.
+pub fn zip_exact_forward(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if data.len() < 30 || &data[0..4] != b"PK\x03\x04" {
+        return None;
+    }
+    let entries = collect_zip_entries(data);
+    let mut spans: Vec<ZipSpan> = Vec::new();
+
+    for (data_start, comp_len, uncomp_len, method, entry_name) in entries {
+        if method != 8 {
+            continue;
+        }
+        let comp_slice = &data[data_start..data_start + comp_len];
+        if let Some((plain, recon, consumed)) = crate::preflate::deflate_split(comp_slice) {
+            if consumed == comp_len && plain.len() == uncomp_len {
+                // Mandatory bit-exact round-trip verification gate
+                if let Ok(recomp) = crate::preflate::deflate_join(&plain, &recon) {
+                    if recomp == comp_slice {
+                        let (inner_tid, t_plain) = transform_inner_entry(&plain, &entry_name);
+                        spans.push(ZipSpan {
+                            data_start,
+                            comp_len,
+                            inner_tid,
+                            transformed_plain: t_plain,
+                            recon_fiber: recon,
+                        });
                     }
-                }
-                if let Some(lvl) = matched_level {
-                    let (inner_tid, t_plain) = transform_inner_entry(&plain, entry_name);
-                    spans.push(ZipSpan {
-                        data_start,
-                        comp_len,
-                        level: lvl,
-                        inner_tid,
-                        transformed_plain: t_plain,
-                    });
                 }
             }
         }
-        pos = data_end;
     }
 
     if spans.is_empty() {
         return None;
     }
 
+    // Format v2 (Pure-Rust Preflate):
+    // meta: [magic: u32 = 0x5052465A ("ZFRP")] [n_spans: u32]
+    //       for each span: [gap_len: u32][t_plain_len: u32][recon_len: u32][inner_tid: u8]
+    //       [tail_len: u32]
+    // transformed (solid stream compressed by BWT-CM):
+    //       [skel_len: u32][fiber_total_len: u32][skeleton][all_recon_fibers][all_transformed_plains]
     let mut skeleton = Vec::new();
+    let mut fiber_stream = Vec::new();
     let mut solid_stream = Vec::new();
-    let mut meta = Vec::new();
+    let mut meta = Vec::with_capacity(12 + spans.len() * 13);
+    meta.extend_from_slice(b"ZFRP");
     meta.extend_from_slice(&(spans.len() as u32).to_le_bytes());
 
     let mut cursor = 0usize;
@@ -231,8 +208,9 @@ pub fn zip_exact_forward(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
         skeleton.extend_from_slice(gap);
         meta.extend_from_slice(&(gap.len() as u32).to_le_bytes());
         meta.extend_from_slice(&(sp.transformed_plain.len() as u32).to_le_bytes());
-        meta.push(sp.level);
+        meta.extend_from_slice(&(sp.recon_fiber.len() as u32).to_le_bytes());
         meta.push(sp.inner_tid);
+        fiber_stream.extend_from_slice(&sp.recon_fiber);
         solid_stream.extend_from_slice(&sp.transformed_plain);
         cursor = sp.data_start + sp.comp_len;
     }
@@ -240,44 +218,69 @@ pub fn zip_exact_forward(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     skeleton.extend_from_slice(tail);
     meta.extend_from_slice(&(tail.len() as u32).to_le_bytes());
 
-    let mut transformed = Vec::with_capacity(4 + skeleton.len() + solid_stream.len());
+    let mut transformed = Vec::with_capacity(8 + skeleton.len() + fiber_stream.len() + solid_stream.len());
     transformed.extend_from_slice(&(skeleton.len() as u32).to_le_bytes());
+    transformed.extend_from_slice(&(fiber_stream.len() as u32).to_le_bytes());
     transformed.extend_from_slice(&skeleton);
+    transformed.extend_from_slice(&fiber_stream);
     transformed.extend_from_slice(&solid_stream);
     Some((meta, transformed))
 }
 
 pub fn zip_exact_inverse(meta: &[u8], transformed: &[u8]) -> Result<Vec<u8>, String> {
-    if meta.len() < 8 || transformed.len() < 4 {
-        return Err("ZIP meta/payload too short".to_string());
+    if meta.len() < 12 || &meta[0..4] != b"ZFRP" {
+        return Err("ZIP meta missing ZFRP header".to_string());
     }
-    let n_spans = u32::from_le_bytes(meta[0..4].try_into().unwrap()) as usize;
+    if transformed.len() < 8 {
+        return Err("ZIP transformed payload too short".to_string());
+    }
+    let n_spans = u32::from_le_bytes(meta[4..8].try_into().unwrap()) as usize;
     let skel_len = u32::from_le_bytes(transformed[0..4].try_into().unwrap()) as usize;
-    if 4 + skel_len > transformed.len() {
-        return Err("ZIP skeleton length out of bounds".to_string());
+    let fiber_len = u32::from_le_bytes(transformed[4..8].try_into().unwrap()) as usize;
+    if 8 + skel_len + fiber_len > transformed.len() {
+        return Err("ZIP skeleton/fiber length out of bounds".to_string());
     }
-    let skeleton = &transformed[4..4 + skel_len];
-    let solid_stream = &transformed[4 + skel_len..];
+    let skeleton = &transformed[8..8 + skel_len];
+    let fiber_stream = &transformed[8 + skel_len..8 + skel_len + fiber_len];
+    let solid_stream = &transformed[8 + skel_len + fiber_len..];
 
     let mut out = Vec::with_capacity(transformed.len());
-    let mut mpos = 4usize;
+    let mut mpos = 8usize;
     let mut spos = 0usize;
+    let mut fpos = 0usize;
     let mut ppos = 0usize;
+
     for _ in 0..n_spans {
+        if mpos + 13 > meta.len() {
+            return Err("ZIP meta truncated in span".to_string());
+        }
         let gap_len = u32::from_le_bytes(meta[mpos..mpos + 4].try_into().unwrap()) as usize;
         let t_len = u32::from_le_bytes(meta[mpos + 4..mpos + 8].try_into().unwrap()) as usize;
-        let level = meta[mpos + 8] as c_int;
-        let inner_tid = meta[mpos + 9];
-        mpos += 10;
+        let r_len = u32::from_le_bytes(meta[mpos + 8..mpos + 12].try_into().unwrap()) as usize;
+        let inner_tid = meta[mpos + 12];
+        mpos += 13;
+
+        if spos + gap_len > skeleton.len() || fpos + r_len > fiber_stream.len() || ppos + t_len > solid_stream.len() {
+            return Err("ZIP inverse slice out of bounds".to_string());
+        }
         out.extend_from_slice(&skeleton[spos..spos + gap_len]);
         spos += gap_len;
+        let recon = &fiber_stream[fpos..fpos + r_len];
+        fpos += r_len;
         let t_slice = &solid_stream[ppos..ppos + t_len];
         ppos += t_len;
+
         let plain = inverse_inner_entry(inner_tid, t_slice)?;
-        let recomp = raw_deflate(&plain, level).ok_or("ZIP raw_deflate failed")?;
+        let recomp = crate::preflate::deflate_join(&plain, recon)?;
         out.extend_from_slice(&recomp);
     }
+    if mpos + 4 > meta.len() {
+        return Err("ZIP meta missing tail_len".to_string());
+    }
     let tail_len = u32::from_le_bytes(meta[mpos..mpos + 4].try_into().unwrap()) as usize;
+    if spos + tail_len > skeleton.len() {
+        return Err("ZIP tail out of bounds".to_string());
+    }
     out.extend_from_slice(&skeleton[spos..spos + tail_len]);
     Ok(out)
 }

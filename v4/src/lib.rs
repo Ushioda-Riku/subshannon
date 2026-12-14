@@ -8,18 +8,24 @@
 
 pub mod archive;
 pub mod audio;
+pub mod binary;
 pub mod bwt;
 pub mod container;
 pub mod detect;
 pub mod entropy;
 pub mod executable;
 pub mod hash;
+pub mod mp4_exact;
+pub mod pdf;
+pub mod png_exact;
+pub mod preflate;
 pub mod rangecoder;
 pub mod image;
 pub mod scientific;
 pub mod structured;
 pub mod textlog;
 pub mod video;
+pub mod wavelet;
 
 use container::{Mode, Sbn2Packet, TransformId};
 use detect::{FileKind, detect_file_kind};
@@ -56,8 +62,9 @@ fn pick_best_exact(
 ) -> Sbn2Packet {
     // Only use fast high-entropy bypass when kind is HighEntropy (avoid skipping MP4 moov at EOF!)
     let skip_raw_comp = if let Some((tid, ref m, ref t)) = candidate {
-        matches!(tid, TransformId::WavExactV3 | TransformId::WavHybridOpusExactV3 | TransformId::WavExactV4 | TransformId::WavHybridOpusExactV4 | TransformId::ImageExactV4 | TransformId::VideoY4mExactV4)
-            && (m.len() + t.len()) * 10 < data.len() * 9
+        (matches!(tid, TransformId::WavExactV3 | TransformId::WavHybridOpusExactV3 | TransformId::WavExactV4 | TransformId::WavHybridOpusExactV4 | TransformId::ImageExactV4 | TransformId::VideoY4mExactV4 | TransformId::PngExact)
+            && (m.len() + t.len()) * 10 < data.len() * 9)
+            || matches!(tid, TransformId::Mp4Exact)
     } else {
         false
     };
@@ -89,10 +96,16 @@ fn pick_best_exact(
                 | TransformId::WavHybridOpusExactV4
                 | TransformId::ImageExactV4
                 | TransformId::VideoY4mExactV4
+                | TransformId::GzipPreflate
+                | TransformId::PdfExact
+                | TransformId::PngExact
+                | TransformId::ImageWaveletProg
+                | TransformId::Mp4Exact
+                | TransformId::FloatProgressive
         ) {
             (BackendId::Raw, transformed.clone())
         } else {
-            let cand_text_hint = matches!(tid, TransformId::ZipSolidRepack);
+            let cand_text_hint = matches!(tid, TransformId::ZipSolidRepack | TransformId::GzipPreflate);
             compress_best(&transformed, cand_text_hint, false)
         };
         let cand_total = meta.len() + payload.len();
@@ -116,8 +129,22 @@ fn pick_best_exact(
 
 /// Progressive Layered Encoder: packs Base layer (instant preview/playback) + Exact Residual (100% SHA-256 bit-exact).
 fn pack_progressive(data: &[u8], kind: FileKind, digest: [u8; 32], opts: &PackOptions) -> Result<Vec<u8>, String> {
-    // WAV Audio: Opus 128k Full-Band CELT Base + SubShannon v3 Exact Residual (100% SHA-256 bit-exact)
+    // WAV Audio: Opus 128k Full-Band CELT Base + SubShannon v4/v3 Exact Residual (100% SHA-256 bit-exact)
     if kind == FileKind::WavAudio {
+        if let Some((meta, payload)) = audio::wav_hybrid_opus_exact_v4_forward(data) {
+            let pkt = Sbn2Packet {
+                mode: Mode::Progressive,
+                kind,
+                transform: TransformId::WavHybridOpusExactV4,
+                backend: BackendId::Raw,
+                orig_len: data.len() as u64,
+                transformed_len: payload.len() as u64,
+                sha256: digest,
+                meta,
+                payload,
+            };
+            return Ok(pkt.serialize());
+        }
         if let Some((meta, payload)) = audio::wav_hybrid_opus_exact_v3_forward(data) {
             let pkt = Sbn2Packet {
                 mode: Mode::Progressive,
@@ -133,35 +160,42 @@ fn pack_progressive(data: &[u8], kind: FileKind, digest: [u8; 32], opts: &PackOp
             return Ok(pkt.serialize());
         }
     }
-    // PPM Images: WebP base + exact pixel residual
+    // PPM Images: Pure-Rust YCoCg-R + CDF 5/3 Wavelet Base + Exact Wavelet Residual (100% SHA-256 bit-exact)
     if kind == FileKind::PpmImage {
-        let (_meta_b, webp_base) = image::image_webp_budget_encode(data, "ppm", opts.image_quality)?;
-        let base_ppm = image::image_webp_budget_decode(b"ppm", &webp_base)?;
-        if base_ppm.len() == data.len() {
-            let mut residual = Vec::with_capacity(data.len());
-            for i in 0..data.len() {
-                residual.push(data[i].wrapping_sub(base_ppm[i]));
-            }
-            let (res_backend, res_comp) = compress_best(&residual, false, false);
-            let mut meta = Vec::with_capacity(8 + webp_base.len());
-            meta.push(res_backend as u8);
-            meta.extend_from_slice(&(webp_base.len() as u32).to_le_bytes());
-            meta.extend_from_slice(&webp_base);
+        if let Some((hdr, w, h, rgb)) = image::parse_ppm_p6(data) {
+            let payload = wavelet::wavelet_encode_rgb(rgb, w, h, opts.image_quality, true)?;
             let pkt = Sbn2Packet {
                 mode: Mode::Progressive,
                 kind,
-                transform: TransformId::ProgressiveLayered,
-                backend: res_backend,
+                transform: TransformId::ImageWaveletProg,
+                backend: BackendId::Raw,
                 orig_len: data.len() as u64,
-                transformed_len: residual.len() as u64,
+                transformed_len: payload.len() as u64,
                 sha256: digest,
-                meta,
-                payload: res_comp,
+                meta: hdr.to_vec(),
+                payload,
             };
             return Ok(pkt.serialize());
         }
     }
-    // Fallback for other formats: exact packet
+    // Float32 Tensors: Bijective BF16-Round Base Prefix + Exact r16 Residual Tail (100% SHA-256 bit-exact)
+    if kind == FileKind::FloatTensor {
+        if let Some((meta, payload)) = scientific::float32_progressive_forward(data) {
+            let pkt = Sbn2Packet {
+                mode: Mode::Progressive,
+                kind,
+                transform: TransformId::FloatProgressive,
+                backend: BackendId::Raw,
+                orig_len: data.len() as u64,
+                transformed_len: payload.len() as u64,
+                sha256: digest,
+                meta,
+                payload,
+            };
+            return Ok(pkt.serialize());
+        }
+    }
+    // Universal fallback for all other formats: Exact packet (100% SHA-256 bit-exact)
     let mut exact_opts = opts.clone();
     exact_opts.mode = Mode::Exact;
     pack(data, None, &exact_opts)
@@ -334,16 +368,21 @@ pub fn pack(data: &[u8], filename: Option<&str>, opts: &PackOptions) -> Result<V
         FileKind::PpmImage | FileKind::BmpImage => image::image_exact_v4_forward(data)
             .map(|(m, t)| (TransformId::ImageExactV4, m, t))
             .or_else(|| image::image_exact_v3_forward(data).map(|(m, t)| (TransformId::ImageExactV3, m, t))),
+        FileKind::PngImage => png_exact::png_exact_forward(data).map(|(m, t)| (TransformId::PngExact, m, t)),
         FileKind::Y4mVideo => video::video_y4m_exact_v4_forward(data).map(|(m, t)| (TransformId::VideoY4mExactV4, m, t)),
         FileKind::LogText => textlog::log_exact_forward(data).map(|(m, t)| (TransformId::LogTemplateSplit, m, t)),
         FileKind::CsvTabular => structured::csv_exact_forward(data).map(|(m, t)| (TransformId::CsvColumnarAlp, m, t)),
         FileKind::JsonlStructured => structured::jsonl_v4_forward(data)
             .map(|(m, t)| (TransformId::JsonlTemplateV4, m, t))
             .or_else(|| structured::jsonl_exact_forward(data).map(|(m, t)| (TransformId::JsonlColumnar, m, t))),
-        FileKind::ElfBinary => executable::exe_exact_forward(data).map(|(m, t)| (TransformId::ExeBcjX86Arm, m, t)),
+        FileKind::ElfBinary | FileKind::PeBinary => executable::exe_exact_forward(data).map(|(m, t)| (TransformId::ExeBcjX86Arm, m, t)),
+        FileKind::GenericBinary => binary::binary_stride_forward(data).map(|(m, t)| (TransformId::BinaryStride, m, t)),
         FileKind::FloatTensor => scientific::float32_exact_forward(data).map(|(m, t)| (TransformId::FloatBytePlane, m, t)),
         FileKind::ObjMesh => scientific::obj_exact_forward(data).map(|(m, t)| (TransformId::ObjVertexDelta, m, t)),
         FileKind::ZipContainer => archive::zip_exact_forward(data).map(|(m, t)| (TransformId::ZipSolidRepack, m, t)),
+        FileKind::GzipStream => preflate::gzip_exact_forward(data).map(|(m, t)| (TransformId::GzipPreflate, m, t)),
+        FileKind::PdfDocument => pdf::pdf_exact_forward(data).map(|(m, t)| (TransformId::PdfExact, m, t)),
+        FileKind::Mp4Video => mp4_exact::mp4_exact_forward(data).map(|(m, t)| (TransformId::Mp4Exact, m, t)),
         _ => None,
     };
 
@@ -381,6 +420,19 @@ pub fn unpack(encoded: &[u8]) -> Result<(Vec<u8>, Sbn2Packet), String> {
         TransformId::FloatErrorBounded => scientific::float32_eb_budget_inverse(&pkt.meta, &transformed)?,
         TransformId::ObjVertexDelta => scientific::obj_exact_inverse(&pkt.meta, &transformed)?,
         TransformId::ZipSolidRepack => archive::zip_exact_inverse(&pkt.meta, &transformed)?,
+        TransformId::GzipPreflate => preflate::gzip_exact_inverse(&pkt.meta, &transformed)?,
+        TransformId::PdfExact => pdf::pdf_exact_inverse(&pkt.meta, &transformed)?,
+        TransformId::PngExact => png_exact::png_exact_inverse(&pkt.meta, &transformed)?,
+        TransformId::ImageWaveletProg => {
+            let (_w, _h, rgb) = wavelet::wavelet_decode_rgb(&transformed, false)?;
+            let mut out = Vec::with_capacity(pkt.meta.len() + rgb.len());
+            out.extend_from_slice(&pkt.meta);
+            out.extend_from_slice(&rgb);
+            out
+        }
+        TransformId::Mp4Exact => mp4_exact::mp4_exact_inverse(&pkt.meta, &transformed)?,
+        TransformId::FloatProgressive => scientific::float32_progressive_inverse(&pkt.meta, &transformed, false)?,
+        TransformId::BinaryStride => binary::binary_stride_inverse(&pkt.meta, &transformed)?,
         TransformId::VideoAv1OpusBudget => video::video_budget_decode(&pkt.meta, &transformed)?,
         TransformId::ProgressiveLayered => {
             if pkt.meta.len() < 5 {
@@ -410,4 +462,22 @@ pub fn unpack(encoded: &[u8]) -> Result<(Vec<u8>, Sbn2Packet), String> {
         }
     }
     Ok((raw, pkt))
+}
+
+/// Extracts ONLY the Lossy Base prefix from a Progressive `.sbn2` packet without decoding the residual tail.
+pub fn unpack_base_only(encoded: &[u8]) -> Result<(Vec<u8>, Sbn2Packet), String> {
+    let pkt = Sbn2Packet::deserialize(encoded)?;
+    let transformed = decompress_backend(pkt.backend, &pkt.payload, pkt.transformed_len as usize)?;
+    let base = match pkt.transform {
+        TransformId::ImageWaveletProg => {
+            let (_w, _h, rgb) = wavelet::wavelet_decode_rgb(&transformed, true)?;
+            let mut out = Vec::with_capacity(pkt.meta.len() + rgb.len());
+            out.extend_from_slice(&pkt.meta);
+            out.extend_from_slice(&rgb);
+            out
+        }
+        TransformId::FloatProgressive => scientific::float32_progressive_inverse(&pkt.meta, &transformed, true)?,
+        _ => return unpack(encoded),
+    };
+    Ok((base, pkt))
 }

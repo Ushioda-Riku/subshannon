@@ -8,7 +8,40 @@
 //! - Zero-dependency std::thread::scope multi-threading (100% deterministic bit-exact)
 
 use std::process::Command;
+use std::sync::OnceLock;
 use crate::rangecoder::{RangeDecoder, RangeEncoder, RiceRangeModel};
+
+pub fn ffmpeg_command() -> Command {
+    let mut cmd = Command::new(resolve_ffmpeg());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    cmd
+}
+
+/// Resolves the `ffmpeg` executable cleanly on Windows/Linux/macOS (cached via `OnceLock`).
+pub fn resolve_ffmpeg() -> String {
+    static FFMPEG_PATH: OnceLock<String> = OnceLock::new();
+    FFMPEG_PATH
+        .get_or_init(|| {
+            if Command::new("ffmpeg").arg("-version").output().is_ok() {
+                return "ffmpeg".to_string();
+            }
+            let candidates = [
+                r"C:\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe",
+                r"C:\ffmpeg\bin\ffmpeg.exe",
+            ];
+            for c in candidates {
+                if std::path::Path::new(c).exists() {
+                    return c.to_string();
+                }
+            }
+            "ffmpeg".to_string()
+        })
+        .clone()
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -1108,12 +1141,13 @@ pub fn wav_exact_v3_inverse(meta: &[u8], payload: &[u8]) -> Result<Vec<u8>, Stri
 /// Budget mode for WAV or MP3: transcode to frequency-domain Opus via native libopus/ffmpeg.
 pub fn audio_opus_budget_encode(data: &[u8], ext: &str, bitrate_bps: u32) -> Result<(Vec<u8>, Vec<u8>), String> {
     let pid = std::process::id();
-    let in_path = format!("/tmp/sbn_aud_in_{}.{}", pid, ext);
-    let out_path = format!("/tmp/sbn_aud_out_{}.opus", pid);
+    let tmp_dir = std::env::temp_dir();
+    let in_path = tmp_dir.join(format!("sbn_aud_in_{}.{}", pid, ext)).to_string_lossy().into_owned();
+    let out_path = tmp_dir.join(format!("sbn_aud_out_{}.opus", pid)).to_string_lossy().into_owned();
     std::fs::write(&in_path, data).map_err(|e| e.to_string())?;
     let kbps = (bitrate_bps / 1000).clamp(8, 128);
     let frame_dur = if kbps <= 20 { "60" } else { "40" };
-    let status = Command::new("ffmpeg")
+    let status = ffmpeg_command()
         .args([
             "-y", "-v", "error", "-i", &in_path,
             "-c:a", "libopus", "-b:a", &format!("{}k", kbps),
@@ -1139,10 +1173,11 @@ pub fn audio_opus_budget_encode(data: &[u8], ext: &str, bitrate_bps: u32) -> Res
 /// Decodes Opus budget stream back to playable WAV PCM.
 pub fn audio_opus_budget_decode(_meta: &[u8], opus_bytes: &[u8]) -> Result<Vec<u8>, String> {
     let pid = std::process::id();
-    let in_path = format!("/tmp/sbn_aud_dec_in_{}.opus", pid);
-    let out_path = format!("/tmp/sbn_aud_dec_out_{}.wav", pid);
+    let tmp_dir = std::env::temp_dir();
+    let in_path = tmp_dir.join(format!("sbn_aud_dec_in_{}.opus", pid)).to_string_lossy().into_owned();
+    let out_path = tmp_dir.join(format!("sbn_aud_dec_out_{}.wav", pid)).to_string_lossy().into_owned();
     std::fs::write(&in_path, opus_bytes).map_err(|e| e.to_string())?;
-    let status = Command::new("ffmpeg")
+    let status = ffmpeg_command()
         .args(["-y", "-v", "error", "-i", &in_path, "-c:a", "pcm_s16le", &out_path])
         .status()
         .map_err(|e| format!("ffmpeg opus decode failed: {}", e))?;
@@ -1182,12 +1217,13 @@ pub fn wav_hybrid_opus_exact_v3_forward(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>
     }
 
     let pid = std::process::id();
-    let in_path = format!("/tmp/sbn_hyb_in_{}.wav", pid);
-    let opus_path = format!("/tmp/sbn_hyb_base_{}.opus", pid);
-    let dec_path = format!("/tmp/sbn_hyb_dec_{}.wav", pid);
+    let tmp_dir = std::env::temp_dir();
+    let in_path = tmp_dir.join(format!("sbn_hyb_in_{}.wav", pid)).to_string_lossy().into_owned();
+    let opus_path = tmp_dir.join(format!("sbn_hyb_base_{}.opus", pid)).to_string_lossy().into_owned();
+    let dec_path = tmp_dir.join(format!("sbn_hyb_dec_{}.wav", pid)).to_string_lossy().into_owned();
     std::fs::write(&in_path, data).ok()?;
 
-    let st1 = Command::new("ffmpeg")
+    let st1 = ffmpeg_command()
         .args([
             "-y", "-v", "error", "-i", &in_path,
             "-c:a", "libopus", "-b:a", "128k",
@@ -1202,7 +1238,7 @@ pub fn wav_hybrid_opus_exact_v3_forward(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>
         return None;
     }
 
-    let st2 = Command::new("ffmpeg")
+    let st2 = ffmpeg_command()
         .args([
             "-y", "-v", "error", "-i", &opus_path,
             "-ar", &sr.to_string(),
@@ -1297,10 +1333,11 @@ pub fn wav_hybrid_opus_exact_v3_inverse(meta: &[u8], payload: &[u8]) -> Result<V
 
     // Decode Opus base at exact (sr, channels)
     let pid = std::process::id();
-    let opus_path = format!("/tmp/sbn_hyb_dec_in_{}.opus", pid);
-    let dec_path = format!("/tmp/sbn_hyb_dec_out_{}.wav", pid);
+    let tmp_dir = std::env::temp_dir();
+    let opus_path = tmp_dir.join(format!("sbn_hyb_dec_in_{}.opus", pid)).to_string_lossy().into_owned();
+    let dec_path = tmp_dir.join(format!("sbn_hyb_dec_out_{}.wav", pid)).to_string_lossy().into_owned();
     std::fs::write(&opus_path, opus_bytes).map_err(|e| e.to_string())?;
-    let st = Command::new("ffmpeg")
+    let st = ffmpeg_command()
         .args([
             "-y", "-v", "error", "-i", &opus_path,
             "-ar", &sr.to_string(),

@@ -479,8 +479,9 @@ pub fn compress_best(data: &[u8], text_hint: bool, fast_high_entropy_bypass: boo
         }
     }
 
-    // 5. Pure-Rust SA-IS BWT + MTF + Context-Adaptive Range Coder (beats xz -9 on JSONL/text)
-    if data.len() <= 8 * 1024 * 1024 && (text_hint || cfg!(not(target_os = "linux"))) {
+    // 5. Pure-Rust Chunked Parallel SA-IS BWT + MTF + Context-Adaptive Range Coder
+    // No 8 MB cap! Works on Windows & Linux for files of arbitrary size.
+    if text_hint || cfg!(not(target_os = "linux")) || data.len() <= 32 * 1024 * 1024 {
         let bwt = crate::bwt::bwt_cm_compress(data);
         if bwt.len() < best_buf.len() {
             best_id = BackendId::BwtCm;

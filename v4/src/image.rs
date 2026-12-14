@@ -7,30 +7,8 @@
 //!   - Exact MDL competition picks the strictly smaller bitstream per image!
 //! - Budget mode (PPM/PNG/JPEG): Native libwebp FFI (WebPEncodeRGB / WebPDecodeRGB) + ffmpeg fallback
 
-#[cfg(target_os = "linux")]
-use std::ffi::c_void;
-#[cfg(target_os = "linux")]
 use std::process::Command;
 use crate::rangecoder::{BinModel, RangeDecoder, RangeEncoder, RiceRangeModel};
-
-#[cfg(target_os = "linux")]
-unsafe extern "C" {
-    fn WebPEncodeRGB(
-        rgb: *const u8,
-        width: i32,
-        height: i32,
-        stride: i32,
-        quality_factor: f32,
-        output: *mut *mut u8,
-    ) -> usize;
-    fn WebPDecodeRGB(
-        data: *const u8,
-        data_size: usize,
-        width: *mut i32,
-        height: *mut i32,
-    ) -> *mut u8;
-    fn WebPFree(ptr: *mut c_void);
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -1031,38 +1009,36 @@ pub fn ppm_exact_inverse(meta: &[u8], transformed: &[u8]) -> Result<Vec<u8>, Str
     image_exact_v3_inverse(meta, transformed)
 }
 
-/// Budget mode for images (PPM, PNG, JPEG): encode via native libwebp FFI at perceptual low-bpp quality.
-#[cfg(not(target_os = "linux"))]
-pub fn image_webp_budget_encode(_data: &[u8], _ext: &str, _quality: f32) -> Result<(Vec<u8>, Vec<u8>), String> {
-    Err("libwebp FFI budget mode requires Linux; use NearLossless (--near-lossless) or Exact mode".to_string())
-}
-
-#[cfg(not(target_os = "linux"))]
-pub fn image_webp_budget_decode(_meta: &[u8], _webp_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    Err("libwebp FFI budget mode requires Linux".to_string())
-}
-
-#[cfg(target_os = "linux")]
+/// Budget mode for images (PPM, BMP, PNG, JPEG): Pure-Rust YCoCg-R + CDF 5/3 Wavelet codec
+/// (cross-platform Windows/Linux/macOS, zero C FFI).
 pub fn image_webp_budget_encode(data: &[u8], ext: &str, quality: f32) -> Result<(Vec<u8>, Vec<u8>), String> {
     if let Some((_hdr, w, h, rgb)) = parse_ppm_p6(data) {
-        let mut out_ptr: *mut u8 = std::ptr::null_mut();
-        let sz = unsafe {
-            WebPEncodeRGB(rgb.as_ptr(), w as i32, h as i32, (w * 3) as i32, quality, &mut out_ptr)
-        };
-        if sz == 0 || out_ptr.is_null() {
-            return Err("WebPEncodeRGB failed".to_string());
-        }
-        let webp_bytes = unsafe { std::slice::from_raw_parts(out_ptr, sz).to_vec() };
-        unsafe { WebPFree(out_ptr as *mut c_void) };
-        return Ok((b"ppm".to_vec(), webp_bytes));
+        let wvl = crate::wavelet::wavelet_encode_rgb(rgb, w, h, quality, false)?;
+        return Ok((b"ppm".to_vec(), wvl));
     }
-
+    if let Some(parsed) = parse_raw_image(data) {
+        let n = parsed.w * parsed.h;
+        let mut rgb = Vec::with_capacity(n * 3);
+        for i in 0..n {
+            rgb.push(parsed.r[i] as u8);
+            rgb.push(parsed.g[i] as u8);
+            rgb.push(parsed.b[i] as u8);
+        }
+        let wvl = crate::wavelet::wavelet_encode_rgb(&rgb, parsed.w, parsed.h, quality, false)?;
+        return Ok((ext.as_bytes().to_vec(), wvl));
+    }
+    // For PNG/JPEG inputs, decode to RGB24 via Windows-safe temp_dir + ffmpeg, then encode with Pure-Rust Wavelet
     let pid = std::process::id();
-    let in_path = format!("/tmp/sbn_img_in_{}.{}", pid, ext);
-    let ppm_path = format!("/tmp/sbn_img_tmp_{}.ppm", pid);
+    let tmp_dir = std::env::temp_dir();
+    let in_path = tmp_dir.join(format!("sbn_img_in_{}.{}", pid, ext));
+    let ppm_path = tmp_dir.join(format!("sbn_img_tmp_{}.ppm", pid));
     std::fs::write(&in_path, data).map_err(|e| e.to_string())?;
-    let status = Command::new("ffmpeg")
-        .args(["-y", "-v", "error", "-i", &in_path, "-pix_fmt", "rgb24", &ppm_path])
+    let ff = crate::audio::resolve_ffmpeg();
+    let status = Command::new(&ff)
+        .args(["-y", "-v", "error", "-i"])
+        .arg(&in_path)
+        .args(["-pix_fmt", "rgb24"])
+        .arg(&ppm_path)
         .status()
         .map_err(|e| format!("ffmpeg image decode failed: {}", e))?;
     let _ = std::fs::remove_file(&in_path);
@@ -1073,34 +1049,17 @@ pub fn image_webp_budget_encode(data: &[u8], ext: &str, quality: f32) -> Result<
     let ppm = std::fs::read(&ppm_path).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&ppm_path);
     let (_hdr, w, h, rgb) = parse_ppm_p6(&ppm).ok_or("Failed to parse decoded PPM")?;
-    let mut out_ptr: *mut u8 = std::ptr::null_mut();
-    let sz = unsafe {
-        WebPEncodeRGB(rgb.as_ptr(), w as i32, h as i32, (w * 3) as i32, quality, &mut out_ptr)
-    };
-    if sz == 0 || out_ptr.is_null() {
-        return Err("WebPEncodeRGB failed".to_string());
-    }
-    let webp_bytes = unsafe { std::slice::from_raw_parts(out_ptr, sz).to_vec() };
-    unsafe { WebPFree(out_ptr as *mut c_void) };
-    Ok((ext.as_bytes().to_vec(), webp_bytes))
+    let wvl = crate::wavelet::wavelet_encode_rgb(rgb, w, h, quality, false)?;
+    Ok((ext.as_bytes().to_vec(), wvl))
 }
 
-#[cfg(target_os = "linux")]
-pub fn image_webp_budget_decode(_meta: &[u8], webp_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let mut w = 0i32;
-    let mut h = 0i32;
-    let rgb_ptr = unsafe { WebPDecodeRGB(webp_bytes.as_ptr(), webp_bytes.len(), &mut w, &mut h) };
-    if rgb_ptr.is_null() || w <= 0 || h <= 0 {
-        return Err("WebPDecodeRGB failed".to_string());
-    }
-    let nbytes = (w as usize) * (h as usize) * 3;
-    let rgb = unsafe { std::slice::from_raw_parts(rgb_ptr, nbytes) };
-    let hdr = format!("P6\n{} {}\n255\n", w, h);
-    let mut out = Vec::with_capacity(hdr.len() + nbytes);
-    out.extend_from_slice(hdr.as_bytes());
-    out.extend_from_slice(rgb);
-    unsafe { WebPFree(rgb_ptr as *mut c_void) };
-    Ok(out)
+pub fn image_webp_budget_decode(_meta: &[u8], payload: &[u8]) -> Result<Vec<u8>, String> {
+    let (w, h, rgb) = crate::wavelet::wavelet_decode_rgb(payload, false)?;
+    let header = format!("P6\n{} {}\n255\n", w, h);
+    let mut ppm = Vec::with_capacity(header.len() + rgb.len());
+    ppm.extend_from_slice(header.as_bytes());
+    ppm.extend_from_slice(&rgb);
+    Ok(ppm)
 }
 
 #[inline(always)]
@@ -1752,6 +1711,32 @@ fn decode_2dlz77_cache_v4(data: &[u8], w: usize, h: usize) -> Result<Vec<u8>, St
         rgb[idx * 3 + 2] = (p & 0xFF) as u8;
     }
     Ok(rgb)
+}
+
+/// Public internal helper for `png_exact.rs`: races v4 RGB coders in parallel.
+pub(crate) fn encode_rgb_v4_best(rgb: &[u8], w: usize, h: usize) -> (u8, Vec<u8>) {
+    let (p0, p1, p2) = std::thread::scope(|sc| {
+        let h0 = sc.spawn(|| encode_subgreen_planes_v4(rgb, w, h, false));
+        let h1 = sc.spawn(|| encode_subgreen_planes_v4(rgb, w, h, true));
+        let h2 = sc.spawn(|| encode_2dlz77_cache_v4(rgb, w, h));
+        (h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap())
+    });
+    if p2.len() <= p0.len() && p2.len() <= p1.len() {
+        (2u8, p2)
+    } else if p1.len() < p0.len() {
+        (1u8, p1)
+    } else {
+        (0u8, p0)
+    }
+}
+
+pub(crate) fn decode_rgb_v4_best(mode: u8, payload: &[u8], w: usize, h: usize) -> Result<Vec<u8>, String> {
+    match mode {
+        0 => Ok(decode_subgreen_planes_v4(payload, w, h, false)),
+        1 => Ok(decode_subgreen_planes_v4(payload, w, h, true)),
+        2 => decode_2dlz77_cache_v4(payload, w, h),
+        _ => Err(format!("Unknown Image v4 mode: {}", mode)),
+    }
 }
 
 /// SubShannon v4 Pure-Rust Bit-Exact Image Codec (PPM & BMP).

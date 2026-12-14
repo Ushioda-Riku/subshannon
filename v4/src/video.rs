@@ -1302,30 +1302,61 @@ pub fn video_y4m_exact_v3_inverse(meta: &[u8], payload: &[u8]) -> Result<Vec<u8>
     Ok(out)
 }
 
-/// Budget mode for MP4/MKV video: Rate-distortion tuned H.265/HEVC + Opus ultra-low-bitrate transcoding.
+/// Budget mode for MP4/MKV video (Loop 5):
+/// Static-frame VFR decimation (`mpdecimate`) + 10-bit `libx265` (`sao=0`, `aq-mode=3`, `rdoq-level=2`)
+/// + Speech-band pre-filtered `libopus` (`highpass=f=80,lowpass=f=7500`, 20k VoIP) in WMP/VLC-safe `.mp4` (`hvc1` + `faststart`).
 pub fn video_budget_encode(data: &[u8], target_bps: u32) -> Result<(Vec<u8>, Vec<u8>), String> {
     let pid = std::process::id();
-    let in_path = format!("/tmp/sbn_vid_in_{}.mp4", pid);
-    let out_path = format!("/tmp/sbn_vid_out_{}.mkv", pid);
+    let tmp_dir = std::env::temp_dir();
+    let in_path = tmp_dir.join(format!("sbn_vid_in_{}.mp4", pid));
+    let out_path = tmp_dir.join(format!("sbn_vid_out_{}.mp4", pid));
     std::fs::write(&in_path, data).map_err(|e| e.to_string())?;
 
-    let total_kbps = (target_bps / 1000).clamp(48, 512);
-    let audio_kbps = if total_kbps <= 128 { 16 } else { 24 };
-    let video_kbps = total_kbps.saturating_sub(audio_kbps + 12).max(24);
-    let (scale_h, fps) = if total_kbps <= 128 { (240, 15) } else { (360, 20) };
+    let total_kbps = (target_bps / 1000).clamp(48, 2000);
+    let (crf, audio_kbps, vf) = if total_kbps <= 96 {
+        (34u8, 20u32, "mpdecimate=hi=768:lo=320:frac=0.33:max=60,scale='min(960,iw)':-2")
+    } else if total_kbps <= 192 {
+        (30u8, 20u32, "mpdecimate=hi=768:lo=320:frac=0.33:max=60")
+    } else {
+        (26u8, 28u32, "mpdecimate=hi=768:lo=320:frac=0.33:max=60")
+    };
 
-    let status = Command::new("ffmpeg")
+    let ff = crate::audio::resolve_ffmpeg();
+    let mut cmd = Command::new(&ff);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let status = cmd
+        .args(["-hide_banner", "-y", "-v", "error", "-i"])
+        .arg(&in_path)
         .args([
-            "-y", "-v", "error", "-i", &in_path,
-            "-vf", &format!("scale=-2:{},fps={}", scale_h, fps),
-            "-c:v", "libx265", "-preset", "fast",
-            "-b:v", &format!("{}k", video_kbps),
-            "-maxrate", &format!("{}k", video_kbps * 2),
-            "-bufsize", &format!("{}k", video_kbps * 4),
-            "-x265-params", "log-level=error:keyint=150",
-            "-c:a", "libopus", "-ac", "1", "-b:a", &format!("{}k", audio_kbps),
-            &out_path,
+            "-map", "0:v:0",
+            "-map", "0:a:0?",
+            "-vf", vf,
+            "-fps_mode", "vfr",
+            "-video_track_timescale", "90000",
+            "-force_key_frames", "expr:gte(t,n_forced*10)",
+            "-c:v", "libx265",
+            "-pix_fmt", "yuv420p10le",
+            "-preset", "medium",
+            "-crf", &crf.to_string(),
+            "-tag:v", "hvc1",
+            "-x265-params",
+            "log-level=error:sao=0:strong-intra-smoothing=0:aq-mode=3:rdoq-level=2:psy-rdoq=1.0:bframes=8:ref=5:keyint=300:min-keyint=15:scenecut=40:early-skip=1:limit-refs=3:limit-tu=4:rc-lookahead=40",
+            "-af", "highpass=f=80,lowpass=f=7500,aresample=async=1:first_pts=0",
+            "-c:a", "libopus",
+            "-ac", "1",
+            "-ar", "48000",
+            "-b:a", &format!("{}k", audio_kbps),
+            "-vbr", "on",
+            "-application", "voip",
+            "-cutoff", "8000",
+            "-compression_level", "10",
+            "-movflags", "+faststart",
         ])
+        .arg(&out_path)
         .status()
         .map_err(|e| format!("ffmpeg video budget failed: {}", e))?;
     let _ = std::fs::remove_file(&in_path);
@@ -1333,9 +1364,9 @@ pub fn video_budget_encode(data: &[u8], target_bps: u32) -> Result<(Vec<u8>, Vec
         let _ = std::fs::remove_file(&out_path);
         return Err("ffmpeg video budget returned non-zero".to_string());
     }
-    let mkv_bytes = std::fs::read(&out_path).map_err(|e| e.to_string())?;
+    let mp4_bytes = std::fs::read(&out_path).map_err(|e| e.to_string())?;
     let _ = std::fs::remove_file(&out_path);
-    Ok((target_bps.to_le_bytes().to_vec(), mkv_bytes))
+    Ok((target_bps.to_le_bytes().to_vec(), mp4_bytes))
 }
 
 pub fn video_budget_decode(_meta: &[u8], mkv_bytes: &[u8]) -> Result<Vec<u8>, String> {

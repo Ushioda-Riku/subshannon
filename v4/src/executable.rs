@@ -36,7 +36,53 @@ fn parse_elf64_exec_sections(data: &[u8]) -> Option<(u16, Vec<(usize, usize, u64
     }
 }
 
-/// Strictly bijective x86_64 BCJ + RIP-relative transform.
+fn parse_pe_exec_sections(data: &[u8]) -> Option<(u16, Vec<(usize, usize, u64)>)> {
+    if data.len() < 0x40 || &data[0..2] != b"MZ" {
+        return None;
+    }
+    let pe = u32::from_le_bytes(data[0x3C..0x40].try_into().ok()?) as usize;
+    if pe.checked_add(24)? > data.len() || &data[pe..pe + 4] != b"PE\0\0" {
+        return None;
+    }
+    let machine = u16::from_le_bytes([data[pe + 4], data[pe + 5]]);
+    if machine != 0x014C && machine != 0x8664 {
+        return None;
+    }
+    let nsec = u16::from_le_bytes([data[pe + 6], data[pe + 7]]) as usize;
+    let opt_sz = u16::from_le_bytes([data[pe + 20], data[pe + 21]]) as usize;
+    let tbl = pe.checked_add(24)?.checked_add(opt_sz)?;
+    if tbl.checked_add(nsec.checked_mul(40)?)? > data.len() {
+        return None;
+    }
+    let mut exec_secs = Vec::new();
+    for i in 0..nsec {
+        let sh = tbl + i * 40;
+        let vaddr = u32::from_le_bytes(data[sh + 12..sh + 16].try_into().ok()?) as u64;
+        let raw_sz = u32::from_le_bytes(data[sh + 16..sh + 20].try_into().ok()?) as usize;
+        let raw_ptr = u32::from_le_bytes(data[sh + 20..sh + 24].try_into().ok()?) as usize;
+        let chars = u32::from_le_bytes(data[sh + 36..sh + 40].try_into().ok()?);
+        if (chars & 0x2000_0020) != 0 && raw_sz >= 64 && raw_ptr.checked_add(raw_sz)? <= data.len() {
+            exec_secs.push((raw_ptr, raw_sz, vaddr));
+        }
+    }
+    exec_secs.sort_by_key(|&(off, _, _)| off);
+    // Reject overlapping sections to guarantee 100% bijective inverse
+    let mut clean: Vec<(usize, usize, u64)> = Vec::new();
+    let mut prev_end = 0usize;
+    for sec in exec_secs {
+        if sec.0 >= prev_end {
+            prev_end = sec.0 + sec.1;
+            clean.push(sec);
+        }
+    }
+    if clean.is_empty() {
+        None
+    } else {
+        Some((62u16, clean)) // Map x86/x86_64 PE to x86 BCJ+RIP+IAT filter
+    }
+}
+
+/// Strictly bijective x86_64 BCJ + RIP-relative + `FF 15` IAT indirect call transform.
 /// Prefix/Opcode/ModR/M bytes are NEVER modified, so forward & inverse visit the exact same offsets!
 fn x86_bcj_apply(buf: &mut [u8], base_va: u64, forward: bool) {
     let n = buf.len();
@@ -50,6 +96,13 @@ fn x86_bcj_apply(buf: &mut [u8], base_va: u64, forward: bool) {
             buf[i + 1..i + 5].copy_from_slice(&new_val.to_le_bytes());
             i += 5;
         } else if b == 0x0F && i + 6 <= n && (buf[i + 1] & 0xF0) == 0x80 {
+            let rel = u32::from_le_bytes([buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]]);
+            let pc = base_va.wrapping_add((i + 6) as u64) as u32;
+            let new_val = if forward { rel.wrapping_add(pc) } else { rel.wrapping_sub(pc) };
+            buf[i + 2..i + 6].copy_from_slice(&new_val.to_le_bytes());
+            i += 6;
+        } else if b == 0xFF && i + 6 <= n && (buf[i + 1] == 0x15 || buf[i + 1] == 0x25) {
+            // x86_64 CALL/JMP [rip + disp32] (Windows IAT import thunks!)
             let rel = u32::from_le_bytes([buf[i + 2], buf[i + 3], buf[i + 4], buf[i + 5]]);
             let pc = base_va.wrapping_add((i + 6) as u64) as u32;
             let new_val = if forward { rel.wrapping_add(pc) } else { rel.wrapping_sub(pc) };
@@ -104,7 +157,7 @@ fn arm64_bcj_apply(buf: &mut [u8], base_va: u64, forward: bool) {
 }
 
 pub fn exe_exact_forward(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
-    let (machine, sections) = parse_elf64_exec_sections(data)?;
+    let (machine, sections) = parse_elf64_exec_sections(data).or_else(|| parse_pe_exec_sections(data))?;
     if machine != 62 && machine != 183 {
         return None;
     }

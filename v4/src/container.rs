@@ -58,6 +58,13 @@ pub enum TransformId {
     VideoY4mExactV4 = 24,
     VideoNearLosslessV4 = 25,
     JsonlTemplateV4 = 26,
+    GzipPreflate = 27,
+    PdfExact = 28,
+    PngExact = 29,
+    ImageWaveletProg = 30,
+    Mp4Exact = 31,
+    BinaryStride = 32,
+    FloatProgressive = 33,
 }
 
 impl TransformId {
@@ -90,6 +97,13 @@ impl TransformId {
             24 => Some(Self::VideoY4mExactV4),
             25 => Some(Self::VideoNearLosslessV4),
             26 => Some(Self::JsonlTemplateV4),
+            27 => Some(Self::GzipPreflate),
+            28 => Some(Self::PdfExact),
+            29 => Some(Self::PngExact),
+            30 => Some(Self::ImageWaveletProg),
+            31 => Some(Self::Mp4Exact),
+            32 => Some(Self::BinaryStride),
+            33 => Some(Self::FloatProgressive),
             _ => None,
         }
     }
@@ -123,6 +137,13 @@ impl TransformId {
             Self::VideoY4mExactV4 => "vid-v4-y4m-2drc",
             Self::VideoNearLosslessV4 => "vid-v4-nearlossless",
             Self::JsonlTemplateV4 => "jsonl-v4-col-utfalias",
+            Self::GzipPreflate => "gzip-preflate-exact",
+            Self::PdfExact => "pdf-preflate-solid",
+            Self::PngExact => "png-preflate-exact",
+            Self::ImageWaveletProg => "img-wavelet-prog",
+            Self::Mp4Exact => "mp4-isobmff-exact",
+            Self::BinaryStride => "bin-stride-plane",
+            Self::FloatProgressive => "float-bf16-prog",
         }
     }
 }

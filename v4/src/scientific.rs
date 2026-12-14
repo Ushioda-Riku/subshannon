@@ -403,3 +403,142 @@ pub fn obj_exact_inverse(_meta: &[u8], data: &[u8]) -> Result<Vec<u8>, String> {
     }
     Ok(out)
 }
+
+/// Loop 7: Bijective Progressive Float32 (BF16-Round Base Prefix + Exact `r16` Residual Tail).
+/// Exact for ALL 2^32 IEEE-754 bit patterns including NaN, -0.0, subnormals, and +-Inf!
+pub fn float32_progressive_forward(data: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
+    if data.len() < 64 || (data.len() % 4) != 0 {
+        return None;
+    }
+    let n = data.len() / 4;
+    let mut base_hi = Vec::with_capacity(n);
+    let mut base_lo = Vec::with_capacity(n);
+    let mut res_hi = Vec::with_capacity(n);
+    let mut res_lo = Vec::with_capacity(n);
+
+    let mut prev_top = 0u16;
+    for chunk in data.chunks_exact(4) {
+        let u = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        let top16 = (u.wrapping_add(0x8000) >> 16) as u16;
+        let r16 = u.wrapping_sub((top16 as u32) << 16) as i16;
+
+        let dt = top16.wrapping_sub(prev_top);
+        prev_top = top16;
+        let tb = dt.to_be_bytes();
+        base_hi.push(tb[0]);
+        base_lo.push(tb[1]);
+
+        let rb = (r16 as u16).to_be_bytes();
+        res_hi.push(rb[0]);
+        res_lo.push(rb[1]);
+    }
+
+    let mut base_raw = Vec::with_capacity(n * 2);
+    base_raw.extend_from_slice(&base_hi);
+    base_raw.extend_from_slice(&base_lo);
+    let mut res_raw = Vec::with_capacity(n * 2);
+    res_raw.extend_from_slice(&res_hi);
+    res_raw.extend_from_slice(&res_lo);
+
+    let ((base_b, base_c), (res_b, res_c)) = std::thread::scope(|sc| {
+        let hb = sc.spawn(|| crate::entropy::compress_best(&base_raw, false, false));
+        let hr = sc.spawn(|| crate::entropy::compress_best(&res_raw, false, false));
+        (hb.join().unwrap(), hr.join().unwrap())
+    });
+
+    let mut payload = Vec::with_capacity(18 + base_c.len() + res_c.len());
+    payload.extend_from_slice(b"F32P");
+    payload.extend_from_slice(&(n as u32).to_le_bytes());
+    payload.push(base_b as u8);
+    payload.extend_from_slice(&(base_c.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&base_c);
+    payload.push(res_b as u8);
+    payload.extend_from_slice(&(res_c.len() as u32).to_le_bytes());
+    payload.extend_from_slice(&res_c);
+
+    Some((Vec::new(), payload))
+}
+
+/// Decodes Progressive Float32. If `base_only == true`, skips the residual tail and outputs
+/// BF16-precision `f32` values directly; if `false`, restores 100% SHA-256 bit-exact `f32` bytes!
+pub fn float32_progressive_inverse(_meta: &[u8], payload: &[u8], base_only: bool) -> Result<Vec<u8>, String> {
+    if payload.len() < 18 || &payload[0..4] != b"F32P" {
+        return Err("Invalid F32P magic".to_string());
+    }
+    let n = u32::from_le_bytes(payload[4..8].try_into().unwrap()) as usize;
+    let base_b = crate::entropy::BackendId::from_u8(payload[8]).ok_or("F32P bad base backend")?;
+    let base_len = u32::from_le_bytes(payload[9..13].try_into().unwrap()) as usize;
+    if 13 + base_len > payload.len() {
+        return Err("F32P base truncated".to_string());
+    }
+    let base_raw = crate::entropy::decompress_backend(base_b, &payload[13..13 + base_len], n * 2)?;
+    if base_raw.len() != n * 2 {
+        return Err("F32P base size mismatch".to_string());
+    }
+
+    let mut top_vals = Vec::with_capacity(n);
+    let mut prev_top = 0u16;
+    for i in 0..n {
+        let dt = u16::from_be_bytes([base_raw[i], base_raw[n + i]]);
+        let top16 = prev_top.wrapping_add(dt);
+        prev_top = top16;
+        top_vals.push(top16);
+    }
+
+    let mut out = Vec::with_capacity(n * 4);
+    if base_only {
+        for &top16 in &top_vals {
+            let u = (top16 as u32) << 16;
+            out.extend_from_slice(&u.to_le_bytes());
+        }
+        return Ok(out);
+    }
+
+    let rpos = 13 + base_len;
+    if rpos + 5 > payload.len() {
+        return Err("F32P residual header truncated".to_string());
+    }
+    let res_b = crate::entropy::BackendId::from_u8(payload[rpos]).ok_or("F32P bad res backend")?;
+    let res_len = u32::from_le_bytes(payload[rpos + 1..rpos + 5].try_into().unwrap()) as usize;
+    if rpos + 5 + res_len > payload.len() {
+        return Err("F32P residual truncated".to_string());
+    }
+    let res_raw = crate::entropy::decompress_backend(res_b, &payload[rpos + 5..rpos + 5 + res_len], n * 2)?;
+    if res_raw.len() != n * 2 {
+        return Err("F32P residual size mismatch".to_string());
+    }
+
+    for i in 0..n {
+        let r16 = u16::from_be_bytes([res_raw[i], res_raw[n + i]]) as i16;
+        let u = ((top_vals[i] as u32) << 16).wrapping_add((r16 as i32) as u32);
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod prog_tests {
+    use super::*;
+
+    #[test]
+    fn test_float32_progressive_all_edge_patterns() {
+        let vals: [u32; 20] = [
+            0x0000_0000, 0x8000_0000, 0x7F80_0000, 0xFF80_0000,
+            0x7FC0_0001, 0xFFC0_1234, 0x0000_0001, 0x007F_FFFF,
+            0x3F80_0000, 0x3F80_7FFF, 0x3F80_8000, 0x3F80_FFFF,
+            0xBF80_0000, 0xBF80_8000, 0xFFFF_FFFF, 0x7FFF_FFFF,
+            0x4049_0FDB, 0x4049_0FDC, 0x4049_0FDD, 0x4049_0FDE,
+        ];
+        let mut raw = Vec::new();
+        for _ in 0..4 {
+            for &v in &vals {
+                raw.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let (meta, payload) = float32_progressive_forward(&raw).unwrap();
+        let exact = float32_progressive_inverse(&meta, &payload, false).unwrap();
+        assert_eq!(exact, raw, "Float32 progressive must be 100% bit-exact for all IEEE-754 edge patterns");
+        let base = float32_progressive_inverse(&meta, &payload, true).unwrap();
+        assert_eq!(base.len(), raw.len());
+    }
+}
